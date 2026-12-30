@@ -18,6 +18,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -75,10 +76,26 @@ func init() {
 	})
 }
 
+func (wa *WhatsAppClient) deleteMetaAISideChatPortal(ctx context.Context) {
+	portalKey := wa.makeWAPortalKey(types.MetaAISideChatJID)
+	portal, err := wa.Main.Bridge.GetExistingPortalByKey(ctx, portalKey)
+	if err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to check Meta AI side chat portal")
+	} else if portal != nil && portal.MXID != "" {
+		wa.UserLogin.QueueRemoteEvent(&simplevent.ChatDelete{
+			EventMeta: simplevent.EventMeta{
+				Type:      bridgev2.RemoteEventChatDelete,
+				PortalKey: portalKey,
+			},
+			OnlyForMe: true,
+		})
+	}
+}
+
 func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 	log := wa.UserLogin.Log
 	ctx := log.WithContext(wa.Main.Bridge.BackgroundCtx)
-	wa.MC.OnWhatsAppEvent(rawEvt)
+	wa.getMC().OnWhatsAppEvent(rawEvt)
 
 	success = true
 	switch evt := rawEvt.(type) {
@@ -181,6 +198,7 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 			go func() {
 				wa.resyncWASARootSecrets(ctx)
 				wa.requestMuseProfile(ctx)
+				wa.deleteMetaAISideChatPortal(ctx)
 			}()
 		}
 		if len(wa.GetStore().PushName) > 0 {
@@ -238,7 +256,11 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 		})
 		wa.notifyOfflineSyncWaiter(fmt.Errorf("stream error: %s", message))
 	case *events.StreamReplaced:
-		wa.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateUnknownError, Error: WAStreamReplaced})
+		wa.UserLogin.BridgeState.Send(status.BridgeState{
+			StateEvent:         status.StateUnknownError,
+			Error:              WAStreamReplaced,
+			BlockAutoReconnect: true,
+		})
 		wa.notifyOfflineSyncWaiter(fmt.Errorf("stream replaced"))
 	case *events.KeepAliveTimeout:
 		wa.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateTransientDisconnect, Error: WAKeepaliveTimeout})
@@ -254,12 +276,17 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 		wa.notifyOfflineSyncWaiter(fmt.Errorf("connection failure: %s (%s)", evt.Reason, evt.Message))
 	case *events.ClientOutdated:
 		wa.UserLogin.Log.Error().Msg("Got a client outdated connect failure. The bridge is likely out of date, please update immediately.")
-		wa.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateUnknownError, Error: WAClientOutdated})
+		wa.UserLogin.BridgeState.Send(status.BridgeState{
+			StateEvent:         status.StateUnknownError,
+			Error:              WAClientOutdated,
+			BlockAutoReconnect: true,
+		})
 		wa.notifyOfflineSyncWaiter(fmt.Errorf("client outdated"))
 	case *events.TemporaryBan:
 		wa.UserLogin.BridgeState.Send(status.BridgeState{
 			StateEvent: status.StateBadCredentials,
 			Error:      WATemporaryBan,
+			UserAction: status.UserActionRestart,
 			Message:    evt.String(),
 		})
 		wa.notifyOfflineSyncWaiter(fmt.Errorf("temporary ban: %s", evt.String()))
@@ -349,6 +376,10 @@ func (wa *WhatsAppClient) handleWAMessage(ctx context.Context, evt *events.Messa
 		}
 		return
 	}
+	if bundle := evt.Message.GetMessageHistoryBundle(); bundle != nil && !evt.Info.IsFromMe && wa.Main.Bridge.Config.Backfill.Enabled {
+		wa.handleMessageHistoryBundle(ctx, evt.Info, bundle)
+		return
+	}
 	if parsedMessageType == "ignore" {
 		return
 	} else if strings.HasPrefix(parsedMessageType, "unknown_protocol_") {
@@ -366,6 +397,14 @@ func (wa *WhatsAppClient) handleWAMessage(ctx context.Context, evt *events.Messa
 	if assocType := messageAssoc.GetAssociationType(); assocType == waE2E.MessageAssociation_HD_IMAGE_DUAL_UPLOAD || assocType == waE2E.MessageAssociation_HD_VIDEO_DUAL_UPLOAD {
 		parentKey := messageAssoc.GetParentMessageKey()
 		protocolMsg, shouldHideEdit := makeHDMediaReplacementEdit(evt.Message, parentKey)
+		if protocolMsg.GetEditedMessage() == nil {
+			wa.UserLogin.Log.Debug().
+				Str("message_id", evt.Info.ID).
+				Str("parent_id", parentKey.GetID()).
+				Stringer("assoc_type", assocType).
+				Msg("Ignoring HD replacement message without replacement content")
+			return
+		}
 		dontRenderEdited = shouldHideEdit
 		wa.UserLogin.Log.Debug().
 			Str("message_id", evt.Info.ID).
@@ -432,6 +471,10 @@ func makeHDMediaReplacementEdit(message *waE2E.Message, parentKey *waCommon.Mess
 	}, true
 }
 
+func isUnreadableMuseMessage(info *types.MessageInfo) bool {
+	return !info.IsFromMe && info.Sender.ToNonAD() == types.MuseJID && info.MsgMetaInfo.TargetID != ""
+}
+
 func (wa *WhatsAppClient) handleWAUndecryptableMessage(ctx context.Context, evt *events.UndecryptableMessage) bool {
 	if !wa.ensureAltJIDs(ctx, &evt.Info.MessageSource, true) {
 		return false
@@ -442,7 +485,10 @@ func (wa *WhatsAppClient) handleWAUndecryptableMessage(ctx context.Context, evt 
 		Str("decrypt_fail", string(evt.DecryptFailMode)).
 		Msg("Received undecryptable WhatsApp message")
 	wa.trackUndecryptable(evt)
-	if evt.DecryptFailMode == events.DecryptFailHide {
+	if evt.DecryptFailMode == events.DecryptFailHide || evt.Info.Category == "peer" {
+		return true
+	}
+	if isUnreadableMuseMessage(&evt.Info) && evt.Info.MsgBotInfo.EditType != "" && evt.Info.MsgBotInfo.EditType != types.EditTypeFirst {
 		return true
 	}
 	if evt.Info.Chat == types.StatusBroadcastJID && !wa.Main.Config.EnableStatusBroadcast {
@@ -514,6 +560,10 @@ func (wa *WhatsAppClient) handleWAReceipt(ctx context.Context, evt *events.Recei
 	} else if evt.Chat.Server == types.NewsletterServer {
 		messageSender = evt.Chat
 	}
+	var messageSenderAlt types.JID
+	if evt.MessageSender.IsEmpty() && evt.Chat.Server == types.BotServer {
+		messageSenderAlt = wa.JID
+	}
 	var chatAlt types.JID
 	if evt.Chat.Server == types.DefaultUserServer {
 		chatLID, _ := wa.GetStore().LIDs.GetLIDForPN(ctx, evt.Chat)
@@ -526,6 +576,9 @@ func (wa *WhatsAppClient) handleWAReceipt(ctx context.Context, evt *events.Recei
 		targets = append(targets, waid.MakeMessageID(evt.Chat, messageSender, id))
 		if !chatAlt.IsEmpty() {
 			targets = append(targets, waid.MakeMessageID(chatAlt, messageSender, id))
+		}
+		if !messageSenderAlt.IsEmpty() {
+			targets = append(targets, waid.MakeMessageID(evt.Chat, messageSenderAlt, id))
 		}
 	}
 	senderLID := evt.Sender
@@ -714,6 +767,27 @@ func (wa *WhatsAppClient) handleWADeleteChat(ctx context.Context, evt *events.De
 			Type:      bridgev2.RemoteEventChatDelete,
 			PortalKey: wa.makeWAPortalKey(chatJID),
 			Timestamp: evt.Timestamp,
+			PreHandleWithResultFunc: func(ctx context.Context, portal *bridgev2.Portal) *bridgev2.EventHandlingResult {
+				messageRange := evt.Action.GetMessageRange()
+				deletedAt := max(
+					evt.Timestamp.Unix(),
+					messageRange.GetLastMessageTimestamp(),
+					messageRange.GetLastSystemMessageTimestamp(),
+				)
+				if deletedAt <= 0 {
+					return nil
+				}
+				lastMessage, err := wa.Main.Bridge.DB.Message.GetLastNInPortal(ctx, portal.PortalKey, 1)
+				if err != nil {
+					zerolog.Ctx(ctx).Err(err).Msg("Failed to get last message to check if chat delete is outdated")
+				} else if len(lastMessage) == 1 && lastMessage[0].Timestamp.Unix() > deletedAt {
+					zerolog.Ctx(ctx).Debug().
+						Time("last_message_ts", lastMessage[0].Timestamp).
+						Msg("Ignoring chat delete that is older than the last message")
+					return ptr.Ptr(bridgev2.EventHandlingResultIgnored)
+				}
+				return nil
+			},
 		},
 		OnlyForMe: true,
 		Children:  true,
@@ -736,6 +810,17 @@ func (wa *WhatsAppClient) handleWADeleteForMe(ctx context.Context, evt *events.D
 
 func (wa *WhatsAppClient) handleWAMarkChatAsRead(ctx context.Context, evt *events.MarkChatAsRead) bool {
 	chatJID := wa.maybeConvertJIDToLID(ctx, evt.JID)
+	if !evt.Action.GetRead() {
+		return wa.UserLogin.QueueRemoteEvent(&simplevent.MarkUnread{
+			EventMeta: simplevent.EventMeta{
+				Type:      bridgev2.RemoteEventMarkUnread,
+				PortalKey: wa.makeWAPortalKey(chatJID),
+				Sender:    wa.makeEventSender(ctx, wa.GetLID()),
+				Timestamp: evt.Timestamp,
+			},
+			Unread: true,
+		}).Success
+	}
 	return wa.UserLogin.QueueRemoteEvent(&simplevent.Receipt{
 		EventMeta: simplevent.EventMeta{
 			Type:      bridgev2.RemoteEventReadReceipt,
@@ -934,7 +1019,9 @@ func (wa *WhatsAppClient) handleWAAppStateSyncComplete(ctx context.Context, evt 
 	defer wa.appStateRecoveryLock.Unlock()
 	meta := wa.UserLogin.Metadata.(*waid.UserLoginMetadata)
 	if ts, exists := meta.AppStateRecoveryAttempted[evt.Name]; exists {
-		delete(wa.appStateFullSyncAttempted, evt.Name)
+		if !evt.Recovery {
+			delete(wa.appStateFullSyncAttempted, evt.Name)
+		}
 		delete(meta.AppStateRecoveryAttempted, evt.Name)
 		err := wa.UserLogin.Save(ctx)
 		if err != nil {
@@ -972,7 +1059,7 @@ func (wa *WhatsAppClient) handleWAAppStateSyncError(ctx context.Context, evt *ev
 		return
 	}
 	if !evt.FullSync {
-		if !lastFullSync.IsZero() {
+		if !lastFullSync.IsZero() && time.Since(lastFullSync) < 48*time.Hour {
 			log.Debug().
 				Err(evt.Error).
 				Time("last_full_sync_attempt", lastFullSync).
@@ -993,13 +1080,37 @@ func (wa *WhatsAppClient) handleWAAppStateSyncError(ctx context.Context, evt *ev
 		}()
 		return
 	}
+	if cli := wa.Client; cli != nil && wa.Main.Config.ResetUnrecoverableAppState && !lastRecovery.IsZero() && meta.PhoneLastSeen.After(lastRecovery) && isFatalAppStateError(evt.Error) {
+		if wa.appStateResetSent.Swap(true) {
+			return
+		}
+		log.Warn().
+			Err(evt.Error).
+			Time("last_recovery_attempt", lastRecovery).
+			Time("phone_last_seen", meta.PhoneLastSeen.Time).
+			Msg("Phone didn't answer app state recovery, sending fatal exception notification")
+		wa.UserLogin.TrackAnalytics("WhatsApp Appstate Fatal Exception", map[string]any{
+			"patch_name": evt.Name,
+		})
+		go func() {
+			_, err := cli.SendPeerMessage(ctx, whatsmeow.BuildFatalAppStateExceptionNotification(evt.Name))
+			if err != nil {
+				log.Err(err).Msg("Failed to send app state fatal exception notification")
+				wa.appStateResetSent.Store(false)
+			} else {
+				log.Info().Msg("Sent app state fatal exception notification")
+			}
+		}()
+		return
+	}
 	log.Info().
 		Err(evt.Error).
 		Msg("Trying recovery for app state after full sync error")
 	if meta.AppStateRecoveryAttempted == nil {
 		meta.AppStateRecoveryAttempted = make(map[appstate.WAPatchName]time.Time)
 	}
-	meta.AppStateRecoveryAttempted[evt.Name] = time.Now()
+	recoveryTS := time.Now()
+	meta.AppStateRecoveryAttempted[evt.Name] = recoveryTS
 	err := wa.UserLogin.Save(ctx)
 	if err != nil {
 		log.Err(err).Msg("Failed to save login metadata after marking app state recovery as attempted")
@@ -1011,6 +1122,20 @@ func (wa *WhatsAppClient) handleWAAppStateSyncError(ctx context.Context, evt *ev
 		resp, err := wa.Client.SendPeerMessage(ctx, whatsmeow.BuildAppStateRecoveryRequest(evt.Name))
 		if err != nil {
 			log.Err(err).Msg("Failed to send app state recovery request")
+			wa.appStateRecoveryLock.Lock()
+			if !meta.AppStateRecoveryAttempted[evt.Name].Equal(recoveryTS) {
+				wa.appStateRecoveryLock.Unlock()
+				return
+			} else if lastRecovery.IsZero() {
+				delete(meta.AppStateRecoveryAttempted, evt.Name)
+			} else {
+				meta.AppStateRecoveryAttempted[evt.Name] = lastRecovery
+			}
+			wa.appStateRecoveryLock.Unlock()
+			err = wa.UserLogin.Save(ctx)
+			if err != nil {
+				log.Err(err).Msg("Failed to save login metadata after unmarking app state recovery as attempted")
+			}
 		} else {
 			log.Debug().
 				Str("message_id", resp.ID).
@@ -1018,6 +1143,16 @@ func (wa *WhatsAppClient) handleWAAppStateSyncError(ctx context.Context, evt *ev
 				Msg("Sent app state recovery request")
 		}
 	}()
+}
+
+func isFatalAppStateError(err error) bool {
+	return errors.Is(err, appstate.ErrMismatchingLTHash) ||
+		errors.Is(err, appstate.ErrMismatchingPatchMAC) ||
+		errors.Is(err, appstate.ErrMismatchingContentMAC) ||
+		errors.Is(err, appstate.ErrMismatchingIndexMAC) ||
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) ||
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) ||
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410)
 }
 
 func (wa *WhatsAppClient) resyncBlocklist(ctx context.Context) func() bool {

@@ -17,6 +17,7 @@
 package msgconv
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"html"
@@ -47,6 +48,7 @@ const (
 	contextKeyClient contextKey = iota
 	contextKeyIntent
 	contextKeyPortal
+	contextKeyPartID
 	ContextKeyEditTargetID
 )
 
@@ -67,6 +69,11 @@ func getEditTargetID(ctx context.Context) types.MessageID {
 	return editID
 }
 
+func getPartID(ctx context.Context) networkid.PartID {
+	partID, _ := ctx.Value(contextKeyPartID).(networkid.PartID)
+	return partID
+}
+
 func (mc *MessageConverter) getBasicUserInfo(ctx context.Context, user types.JID) (id.UserID, string, error) {
 	ghost, err := mc.Bridge.GetGhostByID(ctx, waid.MakeUserID(user))
 	if err != nil {
@@ -75,8 +82,7 @@ func (mc *MessageConverter) getBasicUserInfo(ctx context.Context, user types.JID
 	var pnJID types.JID
 	if user.Server == types.DefaultUserServer {
 		pnJID = user
-	} else if user.Server == types.HiddenUserServer {
-		cli := getClient(ctx)
+	} else if cli := getClient(ctx); user.Server == types.HiddenUserServer && cli != nil {
 		if user.User == cli.Store.GetLID().User {
 			pnJID = cli.Store.GetJID()
 		} else {
@@ -92,7 +98,7 @@ func (mc *MessageConverter) getBasicUserInfo(ctx context.Context, user types.JID
 		portal := getPortal(ctx)
 		login := mc.Bridge.GetCachedUserLoginByID(waid.MakeUserLoginID(pnJID))
 		if login != nil && (portal.Receiver == "" || portal.Receiver == login.ID) {
-			return login.UserMXID, ghost.Name, nil
+			return login.UserMXID, cmp.Or(login.RemoteProfile.Name, ghost.Name), nil
 		}
 	}
 	return ghost.Intent.GetMXID(), ghost.Name, nil
@@ -121,12 +127,20 @@ func (mc *MessageConverter) addMentions(ctx context.Context, mentionedJID []stri
 	}
 }
 
-var failedCommentPart = &bridgev2.ConvertedMessagePart{
-	Type: event.EventMessage,
-	Content: &event.MessageEventContent{
-		Body:    "Failed to decrypt comment",
-		MsgType: event.MsgNotice,
-	},
+func (mc *MessageConverter) addGroupMentions(groupMentions []*waE2E.GroupMention, into *event.MessageEventContent) {
+	if len(groupMentions) == 0 {
+		return
+	}
+	into.EnsureHasHTML()
+	for _, mention := range groupMentions {
+		if mention.GetGroupJID() == "" || mention.GetGroupSubject() == "" {
+			continue
+		}
+		mentionText := "@" + mention.GetGroupJID()
+		replacement := "@" + mention.GetGroupSubject()
+		into.Body = strings.ReplaceAll(into.Body, mentionText, replacement)
+		into.FormattedBody = strings.ReplaceAll(into.FormattedBody, mentionText, html.EscapeString(replacement))
+	}
 }
 
 func (mc *MessageConverter) ToMatrix(
@@ -148,6 +162,7 @@ func (mc *MessageConverter) ToMatrix(
 	ctx = context.WithValue(ctx, contextKeyIntent, intent)
 	ctx = context.WithValue(ctx, contextKeyPortal, portal)
 	var part *bridgev2.ConvertedMessagePart
+	var extraParts []*bridgev2.ConvertedMessagePart
 	var contextInfo *waE2E.ContextInfo
 	switch {
 	case waMsg.Conversation != nil, waMsg.ExtendedTextMessage != nil:
@@ -186,8 +201,14 @@ func (mc *MessageConverter) ToMatrix(
 		part, contextInfo = mc.convertPollUpdateMessage(ctx, info, waMsg.PollUpdateMessage)
 	case waMsg.EventMessage != nil:
 		part, contextInfo = mc.convertEventMessage(ctx, waMsg.EventMessage)
+	case waMsg.EventInviteMessage != nil:
+		part, contextInfo = mc.convertEventInviteMessage(ctx, waMsg.EventInviteMessage)
 	case waMsg.PinInChatMessage != nil:
-		part, contextInfo = mc.convertPinInChatMessage(ctx, waMsg.PinInChatMessage)
+		part, contextInfo = mc.convertPinInChatMessage(ctx, info, waMsg.PinInChatMessage)
+	case waMsg.StatusMentionMessage != nil:
+		part, contextInfo = mc.convertStatusMentionMessage(ctx, info, waMsg.StatusMentionMessage)
+	case waMsg.GroupStatusMentionMessage != nil:
+		part, contextInfo = mc.convertStatusMentionMessage(ctx, info, waMsg.GroupStatusMentionMessage)
 	case waMsg.KeepInChatMessage != nil:
 		part, contextInfo = mc.convertKeepInChatMessage(ctx, waMsg.KeepInChatMessage)
 	case waMsg.RichResponseMessage != nil:
@@ -196,6 +217,14 @@ func (mc *MessageConverter) ToMatrix(
 		part, contextInfo = mc.convertMediaMessage(ctx, waMsg.ImageMessage, "photo", info, isViewOnce, previouslyConvertedPart)
 	case waMsg.StickerMessage != nil:
 		part, contextInfo = mc.convertMediaMessage(ctx, waMsg.StickerMessage, "sticker", info, isViewOnce, previouslyConvertedPart)
+		if audioMsg := waMsg.StickerMessage.GetAudioMessage(); audioMsg != nil {
+			audioPartID := networkid.PartID("audio")
+			audioPart, _ := mc.convertMediaMessage(context.WithValue(ctx, contextKeyPartID, audioPartID), audioMsg, "sticker sound", info, isViewOnce, nil)
+			if audioPart.Content.MsgType == event.MsgAudio {
+				audioPart.ID = audioPartID
+				extraParts = append(extraParts, audioPart)
+			}
+		}
 	case waMsg.VideoMessage != nil:
 		part, contextInfo = mc.convertMediaMessage(ctx, waMsg.VideoMessage, "video attachment", info, isViewOnce, previouslyConvertedPart)
 	case waMsg.PtvMessage != nil:
@@ -218,6 +247,10 @@ func (mc *MessageConverter) ToMatrix(
 		part, contextInfo = mc.convertContactMessage(ctx, waMsg.ContactMessage)
 	case waMsg.ContactsArrayMessage != nil:
 		part, contextInfo = mc.convertContactsArrayMessage(ctx, waMsg.ContactsArrayMessage)
+	case waMsg.SendPaymentMessage != nil, waMsg.RequestPaymentMessage != nil,
+		waMsg.DeclinePaymentRequestMessage != nil, waMsg.CancelPaymentRequestMessage != nil,
+		waMsg.PaymentInviteMessage != nil:
+		part, contextInfo = mc.convertPaymentMessage(ctx, waMsg)
 	case waMsg.PlaceholderMessage != nil:
 		part, contextInfo = mc.convertPlaceholderMessage(ctx, waMsg)
 	case waMsg.GroupInviteMessage != nil:
@@ -227,32 +260,48 @@ func (mc *MessageConverter) ToMatrix(
 	case waMsg.ProtocolMessage != nil && waMsg.ProtocolMessage.GetType() == waE2E.ProtocolMessage_EPHEMERAL_SETTING:
 		part, contextInfo = mc.convertEphemeralSettingMessage(ctx, waMsg.ProtocolMessage, info.Timestamp, isBackfill)
 	case waMsg.EncCommentMessage != nil:
-		part = failedCommentPart
+		part = &bridgev2.ConvertedMessagePart{
+			Type: event.EventMessage,
+			Content: &event.MessageEventContent{
+				Body:    "Failed to decrypt comment",
+				MsgType: event.MsgNotice,
+			},
+		}
 	default:
 		part, contextInfo = mc.convertUnknownMessage(ctx, rawWaMsg)
 	}
 
-	part.Content.Mentions = &event.Mentions{}
-	if part.DBMetadata == nil {
-		part.DBMetadata = &waid.MessageMetadata{}
+	cm := &bridgev2.ConvertedMessage{
+		Parts: append([]*bridgev2.ConvertedMessagePart{part}, extraParts...),
 	}
-	dbMeta := part.DBMetadata.(*waid.MessageMetadata)
-	dbMeta.SenderDeviceID = info.Sender.Device
-	if info.IsIncomingBroadcast() {
-		dbMeta.BroadcastListJID = &info.Chat
+	for _, cmPart := range cm.Parts {
+		cmPart.Content.Mentions = &event.Mentions{}
+		if cmPart.DBMetadata == nil {
+			cmPart.DBMetadata = &waid.MessageMetadata{}
+		}
+		dbMeta := cmPart.DBMetadata.(*waid.MessageMetadata)
+		dbMeta.SenderDeviceID = info.Sender.Device
+		if info.IsIncomingBroadcast() {
+			dbMeta.BroadcastListJID = &info.Chat
+			if cmPart.Extra == nil {
+				cmPart.Extra = map[string]any{}
+			}
+			cmPart.Extra["fi.mau.whatsapp.source_broadcast_list"] = info.Chat.String()
+		}
+	}
+	mc.addMentions(ctx, contextInfo.GetMentionedJID(), part.Content)
+	mc.addGroupMentions(contextInfo.GetGroupMentions(), part.Content)
+	if contextInfo.GetIsSpoiler() {
 		if part.Extra == nil {
 			part.Extra = map[string]any{}
 		}
-		part.Extra["fi.mau.whatsapp.source_broadcast_list"] = info.Chat.String()
+		part.Extra["page.codeberg.everypizza.msc4193.spoiler"] = true
+		part.Extra["town.robin.msc3725.content_warning"] = map[string]any{"type": "town.robin.msc3725.spoiler"}
 	}
-	mc.addMentions(ctx, contextInfo.GetMentionedJID(), part.Content)
 	if contextInfo.GetNonJIDMentions() == 1 {
 		part.Content.Mentions.Room = true
 	}
 
-	cm := &bridgev2.ConvertedMessage{
-		Parts: []*bridgev2.ConvertedMessagePart{part},
-	}
 	if contextInfo.GetExpiration() > 0 {
 		cm.Disappear.Timer = time.Duration(contextInfo.GetExpiration()) * time.Second
 		cm.Disappear.Type = event.DisappearingTypeAfterSend
@@ -293,20 +342,8 @@ func (mc *MessageConverter) ToMatrix(
 		}
 		// TODO set reply to room
 	}
-	if contextInfo.GetIsForwarded() {
-		hasCaption := part.Content.FileName != "" && part.Content.FileName != part.Content.Body
-		isMedia := part.Content.MsgType.IsMedia()
-		isText := part.Content.MsgType.IsText()
-		if isMedia && !hasCaption {
-			part.Content.FileName = part.Content.Body
-			part.Content.Body = "↷ Forwarded"
-			part.Content.Format = event.FormatHTML
-			part.Content.FormattedBody = "<p data-mx-forwarded-notice><em>↷ Forwarded</em></p>"
-		} else if isText || isMedia {
-			part.Content.EnsureHasHTML()
-			part.Content.Body = "↷ Forwarded\n\n" + part.Content.Body
-			part.Content.FormattedBody = "<p data-mx-forwarded-notice><em>↷ Forwarded</em></p>" + part.Content.FormattedBody
-		}
+	if contextInfo.GetIsForwarded() && part.Content.MSC4553Forwarded == nil {
+		part.Content = part.ToForward().WrapInContent()
 	}
 	commentTarget := waMsg.GetEncCommentMessage().GetTargetMessageKey()
 	if commentTarget == nil {
@@ -320,7 +357,6 @@ func (mc *MessageConverter) ToMatrix(
 		}
 		cm.ThreadRoot = ptr.Ptr(waid.MakeMessageID(chat, pcp, commentTarget.GetID()))
 	}
-
 	return cm
 }
 

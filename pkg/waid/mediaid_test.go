@@ -54,8 +54,8 @@ func TestMakeMediaID_OwnMessageInLIDChat(t *testing.T) {
 		t.Fatalf("message ID mismatch between paths: live %q, backfill %q", got, wantMessageID)
 	}
 
-	liveMediaID := MakeMediaID(live, "", ownPhone, nil)
-	backfilledMediaID := MakeMediaID(backfilled, "", ownPhone, nil)
+	liveMediaID := MakeMediaID(live, "", ownPhone, nil, "")
+	backfilledMediaID := MakeMediaID(backfilled, "", ownPhone, nil, "")
 	if !bytes.Equal(liveMediaID, backfilledMediaID) {
 		t.Errorf("media IDs differ between paths:\n live     %x\n backfill %x", liveMediaID, backfilledMediaID)
 	}
@@ -85,7 +85,7 @@ func TestMakeMediaID_GroupSenderNotRewritten(t *testing.T) {
 		ID:            msgID,
 	}
 
-	parsed, err := ParseMediaID(MakeMediaID(info, "", "989911912628", nil))
+	parsed, err := ParseMediaID(MakeMediaID(info, "", "989911912628", nil, ""))
 	if err != nil {
 		t.Fatalf("failed to parse media ID: %v", err)
 	}

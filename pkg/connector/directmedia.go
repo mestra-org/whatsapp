@@ -164,7 +164,19 @@ func (wa *WhatsAppConnector) downloadStickerDirectMedia(ctx context.Context, par
 		return nil, fmt.Errorf("no WhatsApp client found on login %s", parsedID.UserLogin)
 	}
 	sticker, err := wa.MsgConv.GetCachedSticker(ctx, waClient.Client, parsedID.Sticker.PackID, parsedID.Sticker.FileHash)
-	if err != nil {
+	var httpErr whatsmeow.DownloadHTTPError
+	if errors.As(err, &httpErr) {
+		switch httpErr.StatusCode {
+		case http.StatusNotFound, http.StatusGone:
+			return nil, mautrix.MNotFound.WithMessage("Sticker pack not found")
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return nil, mautrix.MForbidden.WithMessage("WhatsApp denied access to the sticker pack")
+		case http.StatusTooManyRequests:
+			return nil, mautrix.MLimitExceeded.WithMessage("Rate limited by WhatsApp while fetching the sticker pack").WithCanRetry(true)
+		default:
+			return nil, mautrix.MUnknown.WithMessage("WhatsApp returned HTTP %d while fetching the sticker pack", httpErr.StatusCode).WithStatus(http.StatusBadGateway).WithCanRetry(true)
+		}
+	} else if err != nil {
 		return nil, err
 	} else if sticker == nil {
 		return nil, mautrix.MNotFound.WithMessage("Sticker not found in pack")
@@ -172,68 +184,13 @@ func (wa *WhatsAppConnector) downloadStickerDirectMedia(ctx context.Context, par
 	return wa.makeDirectMediaResponse(ctx, waClient, sticker, sticker.MimeType, "", nil, params)
 }
 
-// altSenderForMediaID finds the other addressing form (LID or phone number) of the sender
-// encoded in a media ID, so media IDs generated before the sender was normalized can still
-// be resolved to the message row, which always stores the LID form in LID chats.
-func (wa *WhatsAppConnector) altSenderForMediaID(ctx context.Context, parsedID *waid.ParsedMediaID) types.JID {
-	ul := wa.Bridge.GetCachedUserLoginByID(parsedID.UserLogin)
-	if ul == nil {
-		return types.EmptyJID
+func (wa *WhatsAppConnector) downloadMessageDirectMedia(ctx context.Context, parsedID *waid.ParsedMediaID, params map[string]string) (mediaproxy.GetMediaResponse, error) {
+	msg, err := wa.Bridge.DB.Message.GetPartByID(ctx, parsedID.UserLogin, parsedID.Message.String(), parsedID.PartID)
+	if err == nil && msg == nil && parsedID.Message.Chat.Server == types.HiddenUserServer && parsedID.Message.Sender.Server == types.DefaultUserServer {
+		msg, err = wa.getDirectMediaMessageWithLIDSender(ctx, parsedID)
 	}
-	waClient, ok := ul.Client.(*WhatsAppClient)
-	if !ok || waClient.Client == nil {
-		return types.EmptyJID
-	}
-	sender := parsedID.Message.Sender.ToNonAD()
-	var alt types.JID
-	var err error
-	switch sender.Server {
-	case types.DefaultUserServer:
-		if sender.User == waClient.JID.User {
-			return waClient.GetLID().ToNonAD()
-		}
-		alt, err = waClient.GetStore().LIDs.GetLIDForPN(ctx, sender)
-	case types.HiddenUserServer:
-		if sender.User == waClient.GetLID().User {
-			return waClient.JID.ToNonAD()
-		}
-		alt, err = waClient.GetStore().LIDs.GetPNForLID(ctx, sender)
-	default:
-		return types.EmptyJID
-	}
-	if err != nil {
-		zerolog.Ctx(ctx).Warn().Err(err).Stringer("sender", sender).
-			Msg("Failed to look up alternate sender JID for media ID")
-		return types.EmptyJID
-	}
-	return alt
-}
-
-func (wa *WhatsAppConnector) getMessageForDirectMedia(ctx context.Context, parsedID *waid.ParsedMediaID) (*database.Message, error) {
-	msg, err := wa.Bridge.DB.Message.GetFirstPartByID(ctx, parsedID.UserLogin, parsedID.Message.String())
 	if err != nil {
 		return nil, fmt.Errorf("failed to get message: %w", err)
-	} else if msg != nil {
-		return msg, nil
-	}
-	altSender := wa.altSenderForMediaID(ctx, parsedID)
-	if altSender.IsEmpty() {
-		return nil, nil
-	}
-	altID := waid.MakeMessageID(parsedID.Message.Chat, altSender, parsedID.Message.ID)
-	zerolog.Ctx(ctx).Debug().Str("alt_message_id", string(altID)).
-		Msg("Message not found with sender from media ID, retrying with alternate sender")
-	msg, err = wa.Bridge.DB.Message.GetFirstPartByID(ctx, parsedID.UserLogin, altID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get message with alternate sender: %w", err)
-	}
-	return msg, nil
-}
-
-func (wa *WhatsAppConnector) downloadMessageDirectMedia(ctx context.Context, parsedID *waid.ParsedMediaID, params map[string]string) (mediaproxy.GetMediaResponse, error) {
-	msg, err := wa.getMessageForDirectMedia(ctx, parsedID)
-	if err != nil {
-		return nil, err
 	} else if msg == nil {
 		return nil, fmt.Errorf("message not found")
 	}
@@ -271,7 +228,21 @@ func (wa *WhatsAppConnector) downloadMessageDirectMedia(ctx context.Context, par
 	if waClient.Client == nil {
 		return nil, fmt.Errorf("no WhatsApp client found on login")
 	}
-	return wa.makeDirectMediaResponse(ctx, waClient, keys, keys.MimeType, msg.ID, keys, params)
+	retryKeys := keys
+	if msg.PartID != "" {
+		retryKeys = nil
+	}
+	return wa.makeDirectMediaResponse(ctx, waClient, keys, keys.MimeType, msg.ID, retryKeys, params)
+}
+
+func (wa *WhatsAppConnector) getDirectMediaMessageWithLIDSender(ctx context.Context, parsedID *waid.ParsedMediaID) (*database.Message, error) {
+	lid, err := wa.DeviceStore.LIDMap.GetLIDForPN(ctx, parsedID.Message.Sender)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get LID for sender: %w", err)
+	} else if lid.IsEmpty() {
+		return nil, nil
+	}
+	return wa.Bridge.DB.Message.GetPartByID(ctx, parsedID.UserLogin, waid.MakeMessageID(parsedID.Message.Chat, lid, parsedID.Message.ID), parsedID.PartID)
 }
 
 func (wa *WhatsAppConnector) makeDirectMediaResponse(
@@ -287,7 +258,7 @@ func (wa *WhatsAppConnector) makeDirectMediaResponse(
 		Callback: func(f *os.File) (*mediaproxy.FileMeta, error) {
 			log := zerolog.Ctx(ctx)
 			err := waClient.Client.DownloadToFile(ctx, dm, f)
-			if keys != nil && (errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) || errors.Is(err, whatsmeow.ErrNoURLPresent)) {
+			if keys != nil && (errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) || errors.Is(err, whatsmeow.ErrNoURLPresent) || errors.Is(err, whatsmeow.ErrInvalidMediaEncSHA256)) {
 				val := params["com.beeper.interactive_download_request"]
 				if val == "false" || (!wa.Config.DirectMediaAutoRequest && val != "true") {
 					return nil, ErrReloadNeeded
@@ -299,10 +270,19 @@ func (wa *WhatsAppConnector) makeDirectMediaResponse(
 					return nil, err
 				}
 				log.Trace().Msg("Retrying download after successful retry")
+				if _, err = f.Seek(0, io.SeekStart); err != nil {
+					return nil, fmt.Errorf("failed to seek to start of media file: %w", err)
+				} else if err = f.Truncate(0); err != nil {
+					return nil, fmt.Errorf("failed to truncate media file: %w", err)
+				}
 				err = waClient.Client.DownloadToFile(ctx, keys, f)
 			}
 			if errors.Is(err, whatsmeow.ErrInvalidMediaSHA256) {
 				zerolog.Ctx(ctx).Warn().Err(err).Msg("Mismatching media checksums in message. Ignoring because WhatsApp seems to ignore them too")
+			} else if errors.Is(err, whatsmeow.ErrInvalidMediaEncSHA256) {
+				return nil, mautrix.MNotFound.WithMessage("Media on WhatsApp servers doesn't match the message")
+			} else if errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) {
+				return nil, mautrix.MNotFound.WithMessage("Media is no longer available on WhatsApp servers")
 			} else if err != nil {
 				return nil, err
 			}

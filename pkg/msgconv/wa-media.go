@@ -49,6 +49,9 @@ func (mc *MessageConverter) convertMediaMessage(
 	isViewOnce bool,
 	cachedPart *bridgev2.ConvertedMessagePart,
 ) (part *bridgev2.ConvertedMessagePart, contextInfo *waE2E.ContextInfo) {
+	if viewOnceMsg, ok := msg.(MediaMessageWithViewOnce); ok && viewOnceMsg.GetViewOnce() {
+		isViewOnce = true
+	}
 	if mc.DisableViewOnce && isViewOnce {
 		body := "You received a view once message. For added privacy, you can only open it on the WhatsApp app."
 		if messageInfo.IsFromMe {
@@ -69,9 +72,17 @@ func (mc *MessageConverter) convertMediaMessage(
 	}
 	contextInfo = preparedMedia.ContextInfo
 	if cachedPart != nil && msg.GetDirectPath() == "" {
-		cachedPart.Content.Body = preparedMedia.Body
-		cachedPart.Content.Format = preparedMedia.Format
-		cachedPart.Content.FormattedBody = preparedMedia.FormattedBody
+		content := cachedPart.Content
+		forwarded := content.MSC4553Forwarded != nil && content.MSC4553Forwarded.Content != nil
+		if forwarded {
+			content = content.MSC4553Forwarded.Content
+		}
+		content.Body = preparedMedia.Body
+		content.Format = preparedMedia.Format
+		content.FormattedBody = preparedMedia.FormattedBody
+		if forwarded {
+			cachedPart.Content = cachedPart.Content.MSC4553Forwarded.WrapInContent()
+		}
 		return cachedPart, contextInfo
 	}
 	mediaKeys := &FailedMediaKeys{
@@ -85,13 +96,16 @@ func (mc *MessageConverter) convertMediaMessage(
 	if mc.DirectMedia {
 		if preparedMedia.Info.MimeType == "application/was" {
 			preparedMedia.Info.MimeType = "video/lottie+json"
+			preparedMedia.Info.Size = 0
 			preparedMedia.FileName = "sticker.json"
 		}
 		preparedMedia.FillFileName()
 		var err error
 		portal := getPortal(ctx)
 		idOverride := getEditTargetID(ctx)
-		preparedMedia.URL, err = portal.Bridge.Matrix.GenerateContentURI(ctx, waid.MakeMediaID(messageInfo, idOverride, portal.Receiver, getMediaIDVersion(msg)))
+		preparedMedia.URL, preparedMedia.File, err = portal.Bridge.GenerateContentURI(
+			ctx, portal.MXID, waid.MakeMediaID(messageInfo, idOverride, portal.Receiver, getMediaIDVersion(msg), getPartID(ctx)),
+		)
 		if err != nil {
 			panic(fmt.Errorf("failed to generate content URI: %w", err))
 		}
@@ -230,6 +244,11 @@ type MediaMessageWithCaption interface {
 	GetCaption() string
 }
 
+type MediaMessageWithViewOnce interface {
+	MediaMessage
+	GetViewOnce() bool
+}
+
 type MediaMessageWithDimensions interface {
 	MediaMessage
 	GetHeight() uint32
@@ -253,10 +272,10 @@ func fixStickerDimensions(info *event.FileInfo) {
 		info.Width = WhatsAppStickerSize
 		info.Height = WhatsAppStickerSize
 	} else if info.Width > info.Height {
-		info.Height /= info.Width / WhatsAppStickerSize
+		info.Height = info.Height * WhatsAppStickerSize / info.Width
 		info.Width = WhatsAppStickerSize
 	} else {
-		info.Width /= info.Height / WhatsAppStickerSize
+		info.Width = info.Width * WhatsAppStickerSize / info.Height
 		info.Height = WhatsAppStickerSize
 	}
 }
@@ -314,11 +333,13 @@ func prepareMediaMessage(rawMsg MediaMessage) *PreparedMedia {
 		data.MsgType = event.MsgVideo
 		pairedMediaType := msg.GetContextInfo().GetPairedMediaType()
 		if msg.GetGifPlayback() || pairedMediaType == waE2E.ContextInfo_MOTION_PHOTO_PARENT || pairedMediaType == waE2E.ContextInfo_MOTION_PHOTO_CHILD {
-			extraInfo["fi.mau.gif"] = true
-			extraInfo["fi.mau.loop"] = true
-			extraInfo["fi.mau.autoplay"] = true
-			extraInfo["fi.mau.hide_controls"] = true
-			extraInfo["fi.mau.no_audio"] = true
+			data.Info.MauGIF = true
+			data.Info.Extra = map[string]any{
+				"fi.mau.loop":          true,
+				"fi.mau.autoplay":      true,
+				"fi.mau.hide_controls": true,
+				"fi.mau.no_audio":      true,
+			}
 		}
 		data.FileName = "video" + exmime.ExtensionFromMimetype(msg.GetMimetype())
 	default:
@@ -416,6 +437,7 @@ func (mc *MessageConverter) reuploadWhatsAppAttachment(
 		if part.Info.MimeType == "" {
 			part.Info.MimeType = http.DetectContentType(data)
 		}
+		part.Info.Size = len(data)
 		part.FillFileName()
 		part.URL, part.File, err = intent.UploadMedia(ctx, roomID, data, part.FileName, part.Info.MimeType)
 		if err != nil {
@@ -445,7 +467,11 @@ func (mc *MessageConverter) makeMediaFailure(ctx context.Context, mediaInfo *Pre
 	var extra map[string]any
 	var dbMeta any
 	errorMsg := fmt.Sprintf("Failed to bridge %s, please view it on the WhatsApp app", mediaInfo.TypeDescription)
-	if keys != nil && (errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410)) {
+	mediaGone := errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410)
+	if keys == nil && (mediaGone || errors.Is(err, whatsmeow.ErrInvalidMediaEncSHA256)) {
+		// Media retry responses have no keys: the phone already re-uploaded the file, so these can't be recovered
+		logLevel = zerolog.DebugLevel
+	} else if keys != nil && mediaGone {
 		logLevel = zerolog.DebugLevel
 		keys.DirectPath = ""
 		mediaInfo.FailedKeys = keys
